@@ -2,8 +2,11 @@ import { mkdir, readdir, stat } from "node:fs/promises"
 import path from "node:path"
 
 import { query } from "@anthropic-ai/claude-agent-sdk"
+import type { McpServerConfig } from "@anthropic-ai/claude-agent-sdk"
 
 import type { AgentStreamEvent, FileInfo } from "@/lib/agent-events"
+import { evaluateRun } from "@/lib/evaluate"
+import { mcpServersSchema, type McpServerInput } from "@/lib/mcp"
 
 // The Agent SDK spawns the bundled Claude Code CLI as a subprocess
 export const runtime = "nodejs"
@@ -60,6 +63,13 @@ async function diffWorkspace(
   return changed.sort((a, b) => a.path.localeCompare(b.path))
 }
 
+function toMcpServerConfig(input: McpServerInput): McpServerConfig {
+  if (input.transport === "stdio") {
+    return { type: "stdio", command: input.command, args: input.args }
+  }
+  return { type: input.transport, url: input.url }
+}
+
 function toOutputPreview(content: unknown): string | undefined {
   if (typeof content === "string") return content.slice(0, OUTPUT_PREVIEW_LIMIT)
   if (Array.isArray(content)) {
@@ -80,8 +90,9 @@ function toOutputPreview(content: unknown): string | undefined {
 
 export async function POST(request: Request) {
   let prompt: unknown
+  let mcpServersRaw: unknown
   try {
-    ;({ prompt } = await request.json())
+    ;({ prompt, mcpServers: mcpServersRaw } = await request.json())
   } catch {
     return Response.json({ error: "Invalid JSON body" }, { status: 400 })
   }
@@ -91,6 +102,18 @@ export async function POST(request: Request) {
       { status: 400 }
     )
   }
+  const instruction = prompt
+
+  const parsedServers = mcpServersSchema.safeParse(mcpServersRaw ?? [])
+  if (!parsedServers.success) {
+    return Response.json(
+      { error: "mcpServers is not a valid MCP server list" },
+      { status: 400 }
+    )
+  }
+  const mcpServers = Object.fromEntries(
+    parsedServers.data.map((server) => [server.name, toMcpServerConfig(server)])
+  )
 
   const workspaceDir = path.join(process.cwd(), "workspace")
   await mkdir(workspaceDir, { recursive: true })
@@ -104,7 +127,12 @@ export async function POST(request: Request) {
     options: {
       cwd: workspaceDir,
       model: "claude-opus-4-8",
-      allowedTools: ALLOWED_TOOLS,
+      mcpServers,
+      // Allow every tool from each connected MCP server (mcp__<server> prefix)
+      allowedTools: [
+        ...ALLOWED_TOOLS,
+        ...Object.keys(mcpServers).map((name) => `mcp__${name}`),
+      ],
       permissionMode: "bypassPermissions",
       allowDangerouslySkipPermissions: true,
       includePartialMessages: true,
@@ -113,6 +141,11 @@ export async function POST(request: Request) {
       abortController,
     },
   })
+
+  // Evidence collected during the run for the post-run evaluation
+  let responseText = ""
+  const toolCalls: { id: string; name: string; isError: boolean }[] = []
+  let runSucceeded = false
 
   const encoder = new TextEncoder()
   const stream = new ReadableStream<Uint8Array>({
@@ -134,6 +167,7 @@ export async function POST(request: Request) {
                 event.type === "content_block_delta" &&
                 event.delta.type === "text_delta"
               ) {
+                responseText += event.delta.text
                 send({ type: "text-delta", text: event.delta.text })
               }
               break
@@ -151,6 +185,11 @@ export async function POST(request: Request) {
               }
               for (const block of message.message.content) {
                 if (block.type === "tool_use") {
+                  toolCalls.push({
+                    id: block.id,
+                    name: block.name,
+                    isError: false,
+                  })
                   send({
                     type: "tool-start",
                     id: block.id,
@@ -166,6 +205,12 @@ export async function POST(request: Request) {
               if (!Array.isArray(content)) break
               for (const block of content) {
                 if (typeof block === "object" && block.type === "tool_result") {
+                  if (block.is_error === true) {
+                    const call = toolCalls.find(
+                      (c) => c.id === block.tool_use_id
+                    )
+                    if (call) call.isError = true
+                  }
                   send({
                     type: "tool-end",
                     id: block.tool_use_id,
@@ -177,6 +222,7 @@ export async function POST(request: Request) {
               break
             }
             case "result": {
+              runSucceeded = message.subtype === "success" && !message.is_error
               send({
                 type: "done",
                 durationMs: message.duration_ms,
@@ -195,6 +241,32 @@ export async function POST(request: Request) {
         const changedFiles = await diffWorkspace(workspaceDir, workspaceBefore)
         if (changedFiles.length > 0) {
           send({ type: "files", files: changedFiles })
+        }
+
+        // Grade the run: errored runs fail outright, successful runs get the
+        // LLM judge. A null verdict (judge unavailable) sends nothing.
+        if (!abortController.signal.aborted) {
+          if (runSucceeded) {
+            const evaluation = await evaluateRun(
+              {
+                instruction,
+                responseText,
+                toolCalls: toolCalls.map(({ name, isError }) => ({
+                  name,
+                  isError,
+                })),
+                changedFiles: changedFiles.map((file) => file.path),
+              },
+              abortController
+            )
+            if (evaluation) send({ type: "evaluation", ...evaluation })
+          } else {
+            send({
+              type: "evaluation",
+              verdict: "fail",
+              reason: "The run ended with an error.",
+            })
+          }
         }
       } catch (err) {
         if (!abortController.signal.aborted) {

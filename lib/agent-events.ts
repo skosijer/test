@@ -6,6 +6,11 @@ export type FileInfo = {
   size: number
 }
 
+export type Evaluation = {
+  verdict: "pass" | "fail"
+  reason: string
+}
+
 export type AgentStreamEvent =
   | { type: "text-delta"; text: string }
   | { type: "tool-start"; id: string; name: string; input: unknown }
@@ -19,6 +24,7 @@ export type AgentStreamEvent =
       isError: boolean
       errors?: string[]
     }
+  | { type: "evaluation"; verdict: Evaluation["verdict"]; reason: string }
   | { type: "error"; message: string }
 
 export type RunStats = {
@@ -48,5 +54,6 @@ export type ChatMessage = {
   parts: MessagePart[]
   files?: FileInfo[]
   stats?: RunStats
+  evaluation?: Evaluation
   error?: string
 }

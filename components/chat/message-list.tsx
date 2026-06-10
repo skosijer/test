@@ -40,7 +40,13 @@ function AssistantMessage({
           {message.error}
         </p>
       )}
-      {message.stats && <ResultFooter stats={message.stats} />}
+      {message.stats && (
+        <ResultFooter
+          stats={message.stats}
+          evaluation={message.evaluation}
+          isEvaluating={isStreaming}
+        />
+      )}
     </div>
   )
 }

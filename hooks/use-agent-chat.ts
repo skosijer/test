@@ -7,6 +7,7 @@ import type {
   ChatMessage,
   MessagePart,
 } from "@/lib/agent-events"
+import type { McpServerInput } from "@/lib/mcp"
 
 export type ChatStatus = "idle" | "streaming"
 
@@ -74,6 +75,11 @@ function applyEvent(
           errors: event.errors,
         },
       }
+    case "evaluation":
+      return {
+        ...message,
+        evaluation: { verdict: event.verdict, reason: event.reason },
+      }
     case "error":
       return { ...message, error: event.message }
   }
@@ -97,68 +103,74 @@ export function useAgentChat() {
   const [status, setStatus] = useState<ChatStatus>("idle")
   const abortRef = useRef<AbortController | null>(null)
 
-  const send = useCallback(async (prompt: string) => {
-    const trimmed = prompt.trim()
-    if (!trimmed || abortRef.current) return
+  const send = useCallback(
+    async (prompt: string, mcpServers: McpServerInput[] = []) => {
+      const trimmed = prompt.trim()
+      if (!trimmed || abortRef.current) return
 
-    const controller = new AbortController()
-    abortRef.current = controller
-    setStatus("streaming")
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: crypto.randomUUID(),
-        role: "user",
-        parts: [{ kind: "text", text: trimmed }],
-      },
-      { id: crypto.randomUUID(), role: "assistant", parts: [] },
-    ])
+      const controller = new AbortController()
+      abortRef.current = controller
+      setStatus("streaming")
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          role: "user",
+          parts: [{ kind: "text", text: trimmed }],
+        },
+        { id: crypto.randomUUID(), role: "assistant", parts: [] },
+      ])
 
-    const dispatch = (event: AgentStreamEvent) =>
-      setMessages((prev) =>
-        updateLastAssistant(prev, (message) => applyEvent(message, event))
-      )
+      const dispatch = (event: AgentStreamEvent) =>
+        setMessages((prev) =>
+          updateLastAssistant(prev, (message) => applyEvent(message, event))
+        )
 
-    try {
-      const res = await fetch("/api/agent", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt: trimmed }),
-        signal: controller.signal,
-      })
-      if (!res.ok || !res.body) {
-        const detail = await res.json().catch(() => null)
-        throw new Error(detail?.error ?? `Request failed (${res.status})`)
-      }
-
-      const reader = res.body.getReader()
-      const decoder = new TextDecoder()
-      let buffer = ""
-      for (;;) {
-        const { done, value } = await reader.read()
-        if (done) break
-        buffer += decoder.decode(value, { stream: true })
-        const lines = buffer.split("\n")
-        buffer = lines.pop() ?? ""
-        for (const line of lines) {
-          if (line.trim()) dispatch(JSON.parse(line) as AgentStreamEvent)
-        }
-      }
-      if (buffer.trim()) dispatch(JSON.parse(buffer) as AgentStreamEvent)
-    } catch (err) {
-      if (controller.signal.aborted) {
-        setMessages((prev) => updateLastAssistant(prev, interruptRunningTools))
-      } else {
-        dispatch({
-          type: "error",
-          message: err instanceof Error ? err.message : "Something went wrong",
+      try {
+        const res = await fetch("/api/agent", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt: trimmed, mcpServers }),
+          signal: controller.signal,
         })
+        if (!res.ok || !res.body) {
+          const detail = await res.json().catch(() => null)
+          throw new Error(detail?.error ?? `Request failed (${res.status})`)
+        }
+
+        const reader = res.body.getReader()
+        const decoder = new TextDecoder()
+        let buffer = ""
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value, { stream: true })
+          const lines = buffer.split("\n")
+          buffer = lines.pop() ?? ""
+          for (const line of lines) {
+            if (line.trim()) dispatch(JSON.parse(line) as AgentStreamEvent)
+          }
+        }
+        if (buffer.trim()) dispatch(JSON.parse(buffer) as AgentStreamEvent)
+      } catch (err) {
+        if (controller.signal.aborted) {
+          setMessages((prev) =>
+            updateLastAssistant(prev, interruptRunningTools)
+          )
+        } else {
+          dispatch({
+            type: "error",
+            message:
+              err instanceof Error ? err.message : "Something went wrong",
+          })
+        }
+      } finally {
+        abortRef.current = null
+        setStatus("idle")
       }
-    } finally {
-      abortRef.current = null
-      setStatus("idle")
-    }
-  }, [])
+    },
+    []
+  )
 
   const stop = useCallback(() => {
     abortRef.current?.abort()

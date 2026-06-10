@@ -1,8 +1,13 @@
 "use client"
 
+import { useCallback } from "react"
+
 import { useAgentChat } from "@/hooks/use-agent-chat"
+import { useMcpServers } from "@/hooks/use-mcp-servers"
+import { mcpServerSchema } from "@/lib/mcp"
 
 import { ChatInput } from "./chat-input"
+import { McpSettings } from "./mcp-settings"
 import { MessageList } from "./message-list"
 
 function ClaudeMark({ className }: { className?: string }) {
@@ -23,7 +28,21 @@ function ClaudeMark({ className }: { className?: string }) {
 
 export function Chat() {
   const { messages, status, send, stop } = useAgentChat()
+  const { servers, addServer, removeServer, toggleServer } = useMcpServers()
   const isEmpty = messages.length === 0
+
+  const handleSend = useCallback(
+    (prompt: string) => {
+      send(
+        prompt,
+        servers
+          .filter((server) => server.enabled)
+          // parse() strips the UI-only id/enabled fields
+          .map((server) => mcpServerSchema.parse(server))
+      )
+    },
+    [send, servers]
+  )
 
   return (
     <div className="flex h-svh flex-col">
@@ -36,6 +55,12 @@ export function Chat() {
           press <kbd className="rounded border bg-muted px-1 font-mono">d</kbd>{" "}
           for dark mode
         </span>
+        <McpSettings
+          servers={servers}
+          onAdd={addServer}
+          onRemove={removeServer}
+          onToggle={toggleServer}
+        />
       </header>
 
       {isEmpty ? (
@@ -47,7 +72,7 @@ export function Chat() {
                 What can I do for you?
               </h1>
             </div>
-            <ChatInput status={status} onSend={send} onStop={stop} />
+            <ChatInput status={status} onSend={handleSend} onStop={stop} />
             <p className="text-center text-sm text-muted-foreground">
               The agent runs your instruction with file, shell, and web tools
               inside the project&apos;s{" "}
@@ -59,7 +84,7 @@ export function Chat() {
         <>
           <MessageList messages={messages} status={status} />
           <div className="mx-auto w-full max-w-3xl px-4 pb-5">
-            <ChatInput status={status} onSend={send} onStop={stop} />
+            <ChatInput status={status} onSend={handleSend} onStop={stop} />
           </div>
         </>
       )}
